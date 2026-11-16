@@ -10,13 +10,9 @@ void setupSensors() {
     pinMode(LEFT_ULTRASONIC_ECHO_PIN, INPUT);
     pinMode(RIGHT_ULTRASONIC_ECHO_PIN, INPUT);
 
-    //Digital Input
-    pinMode(LEFT_ACTIVE_IR_PIN, INPUT);
-    pinMode(RIGHT_ACTIVE_IR_PIN, INPUT);
-
     //Analog Input
-    pinMode(TOP_FLAME_IR_PIN, INPUT);
-    pinMode(BOTTOM_FLAME_IR_PIN, INPUT);
+    pinMode(FRONT_FLAME_IR_PIN, INPUT);
+    pinMode(BACK_FLAME_IR_PIN, INPUT);
     pinMode(LEFT_FLAME_IR_PIN, INPUT);
     pinMode(RIGHT_FLAME_IR_PIN, INPUT);
 
@@ -67,61 +63,51 @@ int getFrontDistance() {
         }
     }
 
-    if (leftState != 2 && rightState != 2)
-        return -1;
-    
-    // Either front sensor can see a blocking obstacle; use the nearer echo.
-    const unsigned long duration = leftState != 2 ? rightDuration :
-        rightState != 2 ? leftDuration : min(leftDuration, rightDuration);
-    
-        return (duration * 343UL + 10000UL) / 20000UL;
+    // Treat missing, excessively close, and >60 cm echoes as unknown.
+    // Never use an unreliable long-range result as an obstacle measurement.
+    const int leftCm = leftState == 2
+        ? (int)((leftDuration * 343UL + 10000UL) / 20000UL) : -1;
+    const int rightCm = rightState == 2
+        ? (int)((rightDuration * 343UL + 10000UL) / 20000UL) : -1;
+
+    const bool leftValid = leftCm >= 2 && leftCm <= ULTRASONIC_MAX_RELIABLE_CM;
+    const bool rightValid = rightCm >= 2 && rightCm <= ULTRASONIC_MAX_RELIABLE_CM;
+
+    if (leftValid && rightValid)
+        return min(leftCm, rightCm);
+    if (leftValid)
+        return leftCm;
+    if (rightValid)
+        return rightCm;
+        
+    return -1; // No trustworthy in-range echo.
 }
 
-boolean isLeftObstacleDetected() {
-    bool leftObjectDetected = !digitalRead(LEFT_ACTIVE_IR_PIN);
-    Serial.println("Obstacle to left:  " + String(leftObjectDetected));
-    return leftObjectDetected;
-}
-
-boolean isRightObstacleDetected() {
-    bool rightObjectDetected = !digitalRead(RIGHT_ACTIVE_IR_PIN);
-    Serial.println("Obstacle to right:  " + String(rightObjectDetected));
-    return rightObjectDetected;
-}
-    
-boolean isPayloadTouched() {
-    bool leftSwitch = digitalRead(LEFT_KW12_3_PIN);
-    bool rightSwitch = digitalRead(RIGHT_KW12_3_PIN);
-
-    if(leftSwitch == LOW || rightSwitch == LOW) {
-        Serial.println("Touched");
-        return true;
-    } else {
-        Serial.println("Untouched");
-        return false;
-    }
+bool isPayloadTouched() {
+    return digitalRead(LEFT_KW12_3_PIN) == LOW ||
+           digitalRead(RIGHT_KW12_3_PIN) == LOW;
 }
 
 int countFlamesDetected() {
-    int topFlameValue = analogRead(TOP_FLAME_IR_PIN);
-    int bottomFlameValue = analogRead(BOTTOM_FLAME_IR_PIN);
+    int frontFlameValue = analogRead(FRONT_FLAME_IR_PIN);
+    int backFlameValue = analogRead(BACK_FLAME_IR_PIN);
     int leftFlameValue = analogRead(LEFT_FLAME_IR_PIN);
     int rightFlameValue = analogRead(RIGHT_FLAME_IR_PIN);
 
-    Serial.println("Top Flame Analog value: " + String(topFlameValue));
-    Serial.println("Bottom Flame Analog value: " + String(bottomFlameValue));
-    Serial.println("Left Flame Analog value: " + String(leftFlameValue));
-    Serial.println("Right Flame Analog value: " + String(rightFlameValue));
 
     int count = 0;
-    if (topFlameValue < FLAME_THRESHOLD) count++;
-    if (bottomFlameValue < FLAME_THRESHOLD) count++;
-    if (leftFlameValue < FLAME_THRESHOLD) count++;
-    if (rightFlameValue < FLAME_THRESHOLD) count++;
+    if (frontFlameValue < FLAME_THRESHOLD)
+        count++;
+    if (backFlameValue < FLAME_THRESHOLD)
+        count++;
+    if (leftFlameValue < FLAME_THRESHOLD)
+        count++;
+    if (rightFlameValue < FLAME_THRESHOLD)
+        count++;
 
     return count;
 }
 
-boolean isFlameDetected() {
+bool isFlameDetected() {
     return countFlamesDetected() > 0;
 }
