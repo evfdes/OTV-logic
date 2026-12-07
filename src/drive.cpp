@@ -5,17 +5,8 @@
 #include "mission.h"
 
 namespace {
-    struct Pose { float x, y, heading; }; // meters, meters, degrees
-    Pose pose = {FALLBACK_START_X_M, FALLBACK_START_Y_M, FALLBACK_START_HEADING_DEG};
-
-    int leftCommand = 0, rightCommand = 0;
-    int leftDirection = 0, rightDirection = 0;
-
-    unsigned long lastUpdateMs = 0;
-    unsigned long runStartTime = 0;
-    bool sawVision = false;
-    uint32_t lastPoseSequence = 0;
-    unsigned long lastVisionMs = 0;
+    int leftLastPWM = 0, rightLastPWM = 0;
+    int leftLastDirection = 0, rightLastDirection = 0;
 
     int signOf(int value) {
         return (value > 0) - (value < 0);
@@ -26,116 +17,29 @@ namespace {
             degrees -= 360.0f;
         while (degrees < -180.0f)
             degrees += 360.0f;
-        
+
         return degrees;
     }
-
-    bool validVision() {
-        if (!USE_VISION_FEEDBACK || !Enes100.isConnected() || !Enes100.isVisible())
-            return false;
-        
-        const float x = Enes100.getX();
-        const float y = Enes100.getY();
-        const float theta = Enes100.getTheta();
-
-        return isfinite(x) && isfinite(y) && isfinite(theta) &&
-               x >= 0 && x <= ARENA_LENGTH_M &&
-               y >= 0 && y <= ARENA_WIDTH_M;
-    }
-
-    // Estimate movement from commanded PWM between camera observations.
-    // When there is no camera this becomes calibrated, timed dead-reckoning.
-    void updatePose() {
-        const unsigned long now = millis();
-        
-        if (lastUpdateMs != 0) {
-            const float dt = (now - lastUpdateMs) / 1000.0f;
-            const float speed = (leftCommand + rightCommand) * 0.5f /
-                                    CALIBRATION_PWM * FALLBACK_DRIVE_M_PER_S;
-            const float turnRate = (rightCommand - leftCommand) * 0.5f /
-                                    CALIBRATION_PWM * FALLBACK_TURN_DEG_PER_S;
-            const float middleHeading = (pose.heading + turnRate * dt * 0.5f) * PI / 180.0f;
-            pose.x += speed * dt * cosf(middleHeading);
-            pose.y += speed * dt * sinf(middleHeading);
-            pose.heading = wrapDegrees(pose.heading + turnRate * dt);
-        }
-        lastUpdateMs = now;
-
-        if (validVision()) {
-            const uint32_t sequence = Enes100.poseSequence();
-            if (sequence != 0 && (!sawVision || sequence != lastPoseSequence)) {
-                const float x = Enes100.getX();
-                const float y = Enes100.getY();
-                const float theta = Enes100.getTheta();
-                // Reject a pose read while the network task was changing it.
-                if (sequence == Enes100.poseSequence() &&
-                    isfinite(x) && isfinite(y) && isfinite(theta) &&
-                    x >= 0 && x <= ARENA_LENGTH_M &&
-                    y >= 0 && y <= ARENA_WIDTH_M) {
-                    pose = {x, y, wrapDegrees(theta * 180.0f / PI)};
-                    lastPoseSequence = sequence;
-                    lastVisionMs = now;
-                    sawVision = true;
-                }
-            }
-        }
-    }
-
-    // Wait for a frame received AFTER a completed turn pulse.
-    // Retry once; a disconnected or unresponsive camera never blocks movement.
-    void waitForNextFrame(uint32_t previousSequence) {
-        for (int attempt = 0; attempt < 2; ++attempt) {
-            const unsigned long start = millis();
-            while (millis() - start < 450UL) {
-                updatePose();
-                if (lastPoseSequence != previousSequence) return;
-                if (!Enes100.isConnected() || !Enes100.isVisible()) return;
-                delay(10);
-            }
-        }
-    }
-
-    // A fast initial pivot, then lower PWM and shorter pulses near the target.
-    void turnPulse(float degreesRemaining) {
-        const float fraction = min(1.0f, fabsf(degreesRemaining) / 60.0f);
-        const int pwm = constrain((int)lroundf(MIN_TURN_PWM +
-            (TURN_SPEED - MIN_TURN_PWM) * fraction), 0, 255);
-        const float rate = max(1.0f, FALLBACK_TURN_DEG_PER_S * pwm / CALIBRATION_PWM);
-        const int pulseMs = constrain(
-            (int)(0.65f * fabsf(degreesRemaining) * 1000.0f / rate),
-            30, 160);
-        if (degreesRemaining > 0)
-            setMotors(-pwm, pwm);  // counterclockwise
-        else
-            setMotors(pwm, -pwm);  // clockwise
-        delay(pulseMs);
-        stopMoving();
-
-        if (USE_VISION_FEEDBACK && Enes100.isConnected() && Enes100.isVisible()) {
-            updatePose();
-            waitForNextFrame(lastPoseSequence);
-        } else {
-            delay(25); // Small settling time for timed fallback.
-        }
-    }
 }
 
-void startRunTimer() { runStartTime = millis(); }
-
-int getDriveSpeed() {
-    return millis() - runStartTime >= RUN_DURATION_MS - HIGH_SPEED_WINDOW_MS
-        ? FAST_DRIVE_SPEED : DRIVE_SPEED;
+float getX() {
+    return Enes100.getX();
 }
 
-bool visionUsable() {
-    updatePose();
-    return validVision() && sawVision && millis() - lastVisionMs <= 850UL;
+float getY() {
+    return Enes100.getY();
 }
-float getRobotX() { updatePose(); return pose.x; }
-float getRobotY() { updatePose(); return pose.y; }
-int getThetaDegrees() { updatePose(); return normalizeAngle(lroundf(pose.heading)); }
 
-int normalizeAngle(int angle) { return (angle % 360 + 360) % 360; }
+int getThetaDegrees() {
+    return normalizeAngle(
+        lroundf(Enes100.getTheta() * 180.0f / PI)
+    );
+}
+
+int normalizeAngle(int angle) {
+    return (angle % 360 + 360) % 360;
+}
+
 int angleError(int target, int current) {
     return (normalizeAngle(target) - normalizeAngle(current) + 540) % 360 - 180;
 }
@@ -144,170 +48,355 @@ void initDrivePins() {
     pinMode(LEFT_MOTORS_PWM_PIN, OUTPUT);
     pinMode(LEFT_MOTORS_IN1_PIN, OUTPUT);
     pinMode(LEFT_MOTORS_IN2_PIN, OUTPUT);
+
     pinMode(RIGHT_MOTORS_PWM_PIN, OUTPUT);
     pinMode(RIGHT_MOTORS_IN1_PIN, OUTPUT);
     pinMode(RIGHT_MOTORS_IN2_PIN, OUTPUT);
+
     analogWrite(LEFT_MOTORS_PWM_PIN, 0);
     analogWrite(RIGHT_MOTORS_PWM_PIN, 0);
+
     digitalWrite(LEFT_MOTORS_IN1_PIN, LOW);
     digitalWrite(LEFT_MOTORS_IN2_PIN, LOW);
     digitalWrite(RIGHT_MOTORS_IN1_PIN, LOW);
     digitalWrite(RIGHT_MOTORS_IN2_PIN, LOW);
-    lastUpdateMs = millis();
 }
 
 void setMotors(int leftSpeed, int rightSpeed) {
     leftSpeed = constrain(leftSpeed, -255, 255);
     rightSpeed = constrain(rightSpeed, -255, 255);
-    if (leftSpeed == leftCommand && rightSpeed == rightCommand) return;
-    updatePose(); // Integrate the PREVIOUS motor command before changing it.
+
+    if (leftSpeed == leftLastPWM &&
+        rightSpeed == rightLastPWM)
+        return;
 
     if (leftSpeed == 0 && rightSpeed == 0) {
-        // L298N: enabled + equal IN inputs = active brake. Apply only briefly,
-        // then release to avoid holding current through the four motors.
         analogWrite(LEFT_MOTORS_PWM_PIN, 0);
         analogWrite(RIGHT_MOTORS_PWM_PIN, 0);
+
         digitalWrite(LEFT_MOTORS_IN1_PIN, LOW);
         digitalWrite(LEFT_MOTORS_IN2_PIN, LOW);
         digitalWrite(RIGHT_MOTORS_IN1_PIN, LOW);
         digitalWrite(RIGHT_MOTORS_IN2_PIN, LOW);
-        if (USE_ACTIVE_BRAKE) {
-            analogWrite(LEFT_MOTORS_PWM_PIN, 255);
-            analogWrite(RIGHT_MOTORS_PWM_PIN, 255);
-            delay(BRAKE_DURATION_MS);
-            analogWrite(LEFT_MOTORS_PWM_PIN, 0);
-            analogWrite(RIGHT_MOTORS_PWM_PIN, 0);
-        }
-        leftCommand = rightCommand = 0;
-        leftDirection = rightDirection = 0;
+
+        leftLastPWM = rightLastPWM = 0;
+        leftLastDirection = rightLastDirection = 0;
+
         return;
     }
 
-    turnFanOff();
     const int leftSign = signOf(leftSpeed);
     const int rightSign = signOf(rightSpeed);
+
     const bool directionChange =
-        (leftSign && leftSign != leftDirection) ||
-        (rightSign && rightSign != rightDirection);
-    const bool starting = leftCommand == 0 && rightCommand == 0;
+        (leftSign && leftSign != leftLastDirection) ||
+        (rightSign && rightSign != rightLastDirection);
+
+    const bool starting =
+        leftLastPWM == 0 && rightLastPWM == 0;
 
     if (directionChange || starting) {
-        // Disable BOTH sides before updating either direction or restarting.
+        // Disable both sides before changing direction.
         analogWrite(LEFT_MOTORS_PWM_PIN, 0);
         analogWrite(RIGHT_MOTORS_PWM_PIN, 0);
-        if (leftSign && leftSign != leftDirection) {
-            digitalWrite(LEFT_MOTORS_IN1_PIN, leftSign > 0 ? HIGH : LOW);
-            digitalWrite(LEFT_MOTORS_IN2_PIN, leftSign > 0 ? LOW : HIGH);
+
+        if (leftSign && leftSign != leftLastDirection) {
+            digitalWrite(
+                LEFT_MOTORS_IN1_PIN,
+                leftSign > 0 ? HIGH : LOW
+            );
+
+            digitalWrite(
+                LEFT_MOTORS_IN2_PIN,
+                leftSign > 0 ? LOW : HIGH
+            );
         }
-        if (rightSign && rightSign != rightDirection) {
-            digitalWrite(RIGHT_MOTORS_IN1_PIN, rightSign > 0 ? HIGH : LOW);
-            digitalWrite(RIGHT_MOTORS_IN2_PIN, rightSign > 0 ? LOW : HIGH);
+
+        if (rightSign && rightSign != rightLastDirection) {
+            digitalWrite(
+                RIGHT_MOTORS_IN1_PIN,
+                rightSign > 0 ? HIGH : LOW
+            );
+
+            digitalWrite(
+                RIGHT_MOTORS_IN2_PIN,
+                rightSign > 0 ? LOW : HIGH
+            );
         }
-        if (directionChange && !starting) delay(3); // Brief neutral time on reversal.
+
+        if (directionChange && !starting)
+            delay(3);
     }
 
-    // Back-to-back PWM writes; the two physical motors need not accelerate equally.
     analogWrite(LEFT_MOTORS_PWM_PIN, abs(leftSpeed));
     analogWrite(RIGHT_MOTORS_PWM_PIN, abs(rightSpeed));
-    leftCommand = leftSpeed;
-    rightCommand = rightSpeed;
-    if (leftSign) leftDirection = leftSign;
-    if (rightSign) rightDirection = rightSign;
+
+    leftLastPWM = leftSpeed;
+    rightLastPWM = rightSpeed;
+
+    if (leftSign)
+        leftLastDirection = leftSign;
+
+    if (rightSign)
+        rightLastDirection = rightSign;
 }
 
-void stopMoving() { setMotors(0, 0); }
-void moveForward() { setMotors(getDriveSpeed(), getDriveSpeed()); }
-void moveBackward() { setMotors(-getDriveSpeed(), -getDriveSpeed()); }
+void stopMoving() {
+    setMotors(0, 0);
+}
 
 bool rotateTo(int targetDegrees) {
+
     targetDegrees = normalizeAngle(targetDegrees);
-    const unsigned long start = millis();
-    while (millis() - start < TURN_TIMEOUT_MS) {
-        const int remaining = angleError(targetDegrees, getThetaDegrees());
-        if (abs(remaining) <= HEADING_TOLERANCE_DEG) {
-            stopMoving();
-            return true;
+    int remaining = angleError(targetDegrees, getThetaDegrees());
+
+    const int initialRemaining = remaining > 0 ? 1 : -1;
+    bool firstPulse = true;
+    bool overshot = false;
+
+    Enes100.println("Rotating to " + String(targetDegrees) + " degrees, remaining: " + String(remaining) + " degrees");
+
+    while (true) {
+        remaining = angleError(targetDegrees, getThetaDegrees());
+
+        // Detect overshoot.
+        if (remaining * initialRemaining < 0) {
+            overshot = true;
+            Enes100.println("Overshot target angle.");
         }
-        turnPulse((float)remaining);
-    }
-    stopMoving();
-    return false;
-}
 
-// Track cumulative rotation so +180 and -180 keep the requested direction.
-bool rotate(int degrees) {
-    if (degrees == 0) return true;
-    const unsigned long start = millis();
-    float turned = 0.0f;
-    float previous = (float)getThetaDegrees();
-    while (millis() - start < TURN_TIMEOUT_MS) {
-        const float remaining = degrees - turned;
-        if (fabsf(remaining) <= HEADING_TOLERANCE_DEG) {
+        // Accept 1 degree normally, or 5 degrees after overshooting.
+        if (abs(remaining) <= (overshot ? MAX_HEADING_TOLERANCE_DEG : IDEAL_HEADING_TOLERANCE_DEG)) {
             stopMoving();
-            return true;
-        }
-        turnPulse(remaining);
-        const float heading = (float)getThetaDegrees();
-        turned += wrapDegrees(heading - previous);
-        previous = heading;
-    }
-    stopMoving();
-    return false;
-}
-
-bool rotateCW90() { return rotate(-90); }
-bool rotateCCW90() { return rotate(90); }
-bool rotateCW45() { return rotate(-45); }
-bool rotateCCW45() { return rotate(45); }
-
-void driveHeading(int headingDegrees, bool backwards, int speed) {
-    if (speed <= 0) speed = getDriveSpeed();
-    const int error = angleError(headingDegrees, getThetaDegrees());
-    const int correction = constrain(error * 2, -70, 70);
-    const int base = backwards ? -speed : speed;
-    setMotors(base - correction, base + correction);
-}
-
-bool moveTo(float x, float y, bool backwards, bool (*stopCondition)()) {
-    stopMoving();
-    const float startX = getRobotX(), startY = getRobotY();
-    const float pathX = x - startX, pathY = y - startY;
-    const float totalDistance2 = pathX * pathX + pathY * pathY;
-    if (totalDistance2 <= POSITION_TOLERANCE_M * POSITION_TOLERANCE_M)
-        return true;
-
-    const unsigned long start = millis();
-    while (millis() - start < MOVE_TIMEOUT_MS) {
-        if (stopCondition && stopCondition()) {
-            stopMoving();
+            Enes100.println("Turn complete");
             return true;
         }
 
-        const float dx = x - getRobotX(), dy = y - getRobotY();
-        const float distance = sqrtf(dx * dx + dy * dy);
-        // Arrival or crossing the target plane near the route's centerline.
-        const float progress = (getRobotX() - startX) * pathX +
-                               (getRobotY() - startY) * pathY;
-        const float cross = fabsf((getRobotX() - startX) * pathY -
-                                  (getRobotY() - startY) * pathX);
-        if (distance <= POSITION_TOLERANCE_M ||
-            (progress >= totalDistance2 && cross < 0.08f * sqrtf(totalDistance2))) {
-            stopMoving();
-            return true;
-        }
+        // Determine pulse duration.
+        int pulseMs;
 
-        const int heading = normalizeAngle(lroundf(atan2f(dy, dx) * 180.0f / PI)
-                          + (backwards ? 180 : 0));
-        if (abs(angleError(heading, getThetaDegrees())) > 35) {
-            stopMoving();
-            if (!rotateTo(heading)) return false;
+        if (abs(remaining) <= MAX_HEADING_TOLERANCE_DEG)
+            pulseMs = 100;
+        else if (firstPulse)
+            pulseMs = 150;
+        else
+            pulseMs = 130;
+
+        // Turn toward target.
+        if (remaining > 0) {
+            Enes100.println("Turning CCW");
+            setMotors(-255, 255);  // CCW
         } else {
-            int speed = getDriveSpeed();
-            if (distance < 0.18f) speed = min(speed, 160);
-            driveHeading(heading, backwards, speed);
-            delay(40);
+            Enes100.println("Turning CW");
+            setMotors(255, -255);  // CW
+        }
+
+        delay(pulseMs);
+        stopMoving();
+        delay(200);
+
+        firstPulse = false;
+    }
+}
+
+bool rotate(int degrees) {
+    return rotateTo(getThetaDegrees() + degrees);
+}
+
+bool rotateCW90() {
+    return rotate(-90);
+}
+
+bool rotateCCW90() {
+    return rotate(90);
+}
+
+bool rotateCW45() {
+    return rotate(-45);
+}
+
+bool rotateCCW45() {
+    return rotate(45);
+}
+
+void moveForward() {
+    setMotors(DRIVE_SPEED, DRIVE_SPEED);
+}
+
+void moveBackward() {
+    setMotors(-DRIVE_SPEED, -DRIVE_SPEED);
+}
+
+
+bool moveTo(float x, float y, bool backwards) {
+    stopMoving();
+
+    const float startX = getX();
+    const float startY = getY();
+
+    const bool xOnly = x != -1 && y == -1;
+    const bool yOnly = y != -1 && x == -1;
+
+    const int xDirection = (x > startX) - (x < startX);
+    const int yDirection = (y > startY) - (y < startY);
+
+    const String primaryAxis = xOnly ? "X" : "Y";
+    const String lateralAxis = xOnly ? "Y" : "X";
+
+    // Determine intended cardinal heading.
+    int intendedHeading = getThetaDegrees();
+
+    if (xOnly && xDirection != 0)
+        intendedHeading = xDirection > 0 ? 0 : 180;
+    else if (yOnly && yDirection != 0)
+        intendedHeading = yDirection > 0 ? 90 : 270;
+
+    if ((xOnly && xDirection != 0) ||
+        (yOnly && yDirection != 0)) {
+        if (backwards)
+            intendedHeading = normalizeAngle(intendedHeading + 180);
+    }
+
+    // Movement summary.
+    Enes100.println("");
+    Enes100.println("========== MOVEMENT START ==========");
+    Enes100.println("");
+
+    Enes100.println(
+        String("Mode: ") + (backwards ? "BACKWARD" : "FORWARD") +
+        " | " + (xOnly ? "X-axis" : yOnly ? "Y-axis" : "Both axes")
+    );
+
+    Enes100.println("Start: X=" + String(startX, 3) +
+        ", Y=" + String(startY, 3) + " m");
+
+    String goalX = x == -1
+        ? "Maintain X=" + String(startX, 3)
+        : String("X ") + (xDirection > 0 ? ">= " :
+                          xDirection < 0 ? "<= " : "= ") + String(x, 3);
+
+    String goalY = y == -1
+        ? "Maintain Y=" + String(startY, 3)
+        : String("Y ") + (yDirection > 0 ? ">= " :
+                          yDirection < 0 ? "<= " : "= ") + String(y, 3);
+
+    Enes100.println("Goal:  " + goalX + " m | " + goalY + " m");
+
+    Enes100.println("Heading: " + String(getThetaDegrees()) +
+        " deg (intended: " + String(intendedHeading) + " deg)");
+
+    Enes100.println("");
+
+    bool continuousMovement = false;
+
+    while (true) {
+        const float currentX = getX();
+        const float currentY = getY();
+
+        const float dx = x == -1 ? 0 : max(0.0f, (x - currentX) * xDirection);
+        const float dy = y == -1 ? 0 : max(0.0f, (y - currentY) * yDirection);
+
+        // Target coordinates reached or crossed.
+        if (dx == 0 && dy == 0) {
+            stopMoving();
+            continuousMovement = false;
+
+            // No lateral correction for diagonal movements.
+            if (!xOnly && !yOnly) {
+                Enes100.println("\n[CHECK] Both coordinates | PASS");
+                Enes100.println("========== MOVEMENT COMPLETE ==========");
+                Enes100.println("Final: X=" + String(getX(), 3) + ", Y=" + String(getY(), 3) + " m");
+                return true;
+            }
+            delay(300);
+
+            // Recheck primary coordinate after stopping.
+            const float primaryPosition = xOnly ? getX() : getY();
+            const float primaryRemaining = xOnly ? (x - primaryPosition) * xDirection : (y - primaryPosition) * yDirection;
+
+            if (primaryRemaining > 0) {
+                Enes100.println("\n[CHECK] " + primaryAxis + "=" + String(primaryPosition, 3) + " m | FAIL (" + String(primaryRemaining * 100, 1) + " cm left)");
+                continue;
+            }
+
+            Enes100.println("[CHECK] " + primaryAxis + "=" + String(primaryPosition, 3) + " m | PASS");
+
+            // Calculate lateral displacement.
+            const float lateralPosition = xOnly ? getY() : getX();
+            const float lateralError = xOnly ? startY - lateralPosition : startX - lateralPosition;
+            const bool lateralSatisfied = fabsf(lateralError) <= POSITION_TOLERANCE_M;
+
+            Enes100.println("[CHECK] " + lateralAxis + "=" + String(lateralPosition, 3) + " m | " + (lateralSatisfied ? "PASS" : "FAIL") + " (" + String(fabsf(lateralError) * 100, 1) + " cm drift)");
+
+            if (lateralSatisfied) {
+                Enes100.println("\n========== MOVEMENT COMPLETE ==========");
+                Enes100.println("Final: X=" + String(getX(), 3) + ", Y=" + String(getY(), 3) + " m");
+                return true;
+            }
+
+            Enes100.println("\n---------- LATERAL CORRECTION ----------\n");
+
+            const int lateralDirection = lateralError > 0 ? 1 : -1;
+
+            // Turn toward the original lateral coordinate.
+            const int correctionHeading = xOnly ? (lateralDirection > 0 ? 90 : 270) : (lateralDirection > 0 ? 0 : 180);
+
+            Enes100.println("[TURN] Face " + String(correctionHeading) + " deg (" + (lateralDirection > 0 ? "+" : "-") + lateralAxis + ")");
+
+            rotateTo(correctionHeading);
+
+            // Pulse forward until the original coordinate is crossed.
+            while (true) {
+                const float remaining = xOnly ? (startY - getY()) * lateralDirection : (startX - getX()) * lateralDirection;
+
+                if (remaining <= 0) {
+                    Enes100.println("[FIX " + lateralAxis + "] Original " + lateralAxis + " crossed");
+                    break;
+                }
+                const int pulseMs = remaining <= 0.05f ? 120 : 150;
+
+                moveForward();
+                delay(pulseMs);
+                stopMoving();
+
+                Enes100.println("[FIX " + lateralAxis + "] " + String(pulseMs) + " ms pulse | " + String(remaining * 100, 1) + " cm left");
+                delay(300);
+            }
+
+            // Restore intended heading.
+            Enes100.println("\n[TURN] Restore heading to " + String(intendedHeading) + " deg");
+
+            rotateTo(intendedHeading);
+
+            Enes100.println("\n---------- VERIFY POSITION ----------\n");
+
+            // Recheck both primary position and lateral displacement.
+            continue;
+        }
+
+        const float distance = sqrtf(dx * dx + dy * dy);
+
+        if (distance <= 0.40f) {
+            const int pulseMs = distance <= 0.15f ? 120 : 150;
+
+            backwards ? moveBackward() : moveForward();
+
+            delay(pulseMs);
+            stopMoving();
+
+            Enes100.println("[DRIVE] " + String(pulseMs) + " ms pulse | " + String(distance * 100, 1) + " cm left");
+            
+            delay(300);
+            continuousMovement = false;
+
+        } else {
+            if (!continuousMovement) {
+                Enes100.println("[DRIVE] Continuous | " + String(distance * 100, 1) + " cm left");
+                continuousMovement = true;
+            }
+
+            backwards ? moveBackward() : moveForward();
+            delay(10);
         }
     }
-    stopMoving();
-    return false;
 }

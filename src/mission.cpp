@@ -18,6 +18,7 @@ void turnFanOn() {
 
 void turnFanOff() {
     digitalWrite(FAN_PIN, LOW);
+    delay(5000);
 }
 
 bool extinguishFlames() {
