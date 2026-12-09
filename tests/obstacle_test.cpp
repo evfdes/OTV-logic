@@ -6,7 +6,7 @@
 #include "navigation.h"
 #include "sensors.h"
 
-constexpr float MIDDLE_Y = 1.00f;
+constexpr float OBSTACLE_TEST_ENTRY_X_M = 0.50f;
 
 bool testReady = false;
 
@@ -45,29 +45,12 @@ void loop() {
     Enes100.println(String("[VISION] getTheta took ") + String(visionTime) + " us");
 
     if (testReady) {
-        const int middleHeading = startedAtBottom() ? 90 : 270;
-
-        Enes100.println("[TEST] Turning toward middle lane; heading=", middleHeading);
-
-        success = rotateTo(middleHeading);
+        Enes100.println("[TEST] Establishing east clearance at x=", OBSTACLE_TEST_ENTRY_X_M);
+        success = rotateTo(0) &&
+            moveTo(OBSTACLE_TEST_ENTRY_X_M, -1, getX() > OBSTACLE_TEST_ENTRY_X_M);
 
         if (success) {
-            Enes100.println("[TEST] Moving to middle lane y=", MIDDLE_Y);
-            success = moveTo(-1, MIDDLE_Y);
-        }
-
-        const unsigned long visionStart = micros();
-        const float theta = Enes100.getTheta();
-        const unsigned long visionTime = micros() - visionStart;
-        Enes100.println(String("[VISION] getTheta took ") + String(visionTime) + " us");
-
-        if (success) {
-            Enes100.println("[TEST] Turning east toward obstacles");
-            success = rotateTo(0);
-        }
-
-        if (success) {
-            Enes100.println("[TEST] Beginning obstacle navigation");
+            Enes100.println("[TEST] Beginning obstacle navigation via the middle lane");
             success = navigateObstacles();
         }
     }

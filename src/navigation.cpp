@@ -1,3 +1,4 @@
+#include <math.h>
 #include <Enes100.h>
 #include "config.h"
 #include "drive.h"
@@ -7,25 +8,109 @@
 namespace {
     bool startBottom = false;
 
-    void printPosition() {
-        Enes100.println("[POSE] x=", Enes100.getX(), " y=", Enes100.getY(), " heading=", getThetaDegrees());
+    struct Waypoint {
+        float x;
+        float y;
+        int heading;
+    };
+
+    struct PayloadRoute {
+        Waypoint legs[3];
+        Waypoint seating;
+    };
+
+    constexpr PayloadRoute bottomRoute = {
+        {{0.50f, 0.85f, 90}, {0.90f, 0.85f, 0}, {0.90f, 1.10f, 90}},
+        {0.77867f, 1.22133f, 135}
+    };
+    constexpr PayloadRoute topRoute = {
+        {{0.50f, 1.15f, 270}, {0.10f, 1.15f, 180}, {0.10f, 0.90f, 270}},
+        {0.22133f, 0.77867f, 315}
+    };
+
+    const PayloadRoute& payloadRoute() {
+        return startBottom ? bottomRoute : topRoute;
     }
 
-    bool enterLane(float y) {
+    template <typename State>
+    State waitForStableSwitchState(State (*readState)()) {
+        constexpr unsigned long debounceMs = 40;
+        State state = readState();
+        unsigned long lastChange = millis();
+
+        while (true) {
+            delay(5);
+            const State sample = readState();
+            if (sample != state) {
+                state = sample;
+                lastChange = millis();
+            }
+            if (millis() - lastChange >= debounceMs) return state;
+        }
+    }
+
+    void printPosition() {
+        const VisionPose pose = waitForVisionPose();
+        Enes100.println("[POSE] x=", pose.x, " y=", pose.y, " heading=", pose.heading);
+    }
+
+    bool laneTurnHasClearance(float westLimit, float eastLimit) {
+        const VisionPose pose = waitForVisionPose();
+        const float radians = pose.heading * (PI / 180.0f);
+        const float centerX = pose.x - MARKER_FORWARD_FROM_TURN_CENTER_M * cosf(radians);
+        const float centerY = pose.y - MARKER_FORWARD_FROM_TURN_CENTER_M * sinf(radians);
+        if (centerX < WALL_TURN_CLEARANCE_M || centerX > ARENA_LENGTH_M - WALL_TURN_CLEARANCE_M
+            || centerY < WALL_TURN_CLEARANCE_M || centerY > ARENA_WIDTH_M - WALL_TURN_CLEARANCE_M) return false;
+
+        // East-to-sideways turns sweep the rear west and the arm east of the pivot.
+        return (westLimit == 0.0f || centerX - REAR_TURN_SWEEP_M - OBSTACLE_TURN_MARGIN_M >= westLimit)
+            && (eastLimit == ARENA_LENGTH_M || centerX + FRONT_TURN_SWEEP_M + OBSTACLE_TURN_MARGIN_M <= eastLimit);
+    }
+
+    bool enterLane(float y, float westLimit = 0.0f, float eastLimit = ARENA_LENGTH_M) {
         Enes100.println("[LANE] Moving to y=", y);
 
-        // moveTo() drives along the current heading, so turn first.
-        if (y > Enes100.getY()) {
-            if (!rotateTo(90)) return false;
-        } else if (y < Enes100.getY()) {
-            if (!rotateTo(270)) return false;
+        const float laneInset = WALL_TURN_CLEARANCE_M + LONGITUDINAL_TOLERANCE_M;
+        if (y < laneInset || y > ARENA_WIDTH_M - laneInset) return false;
+        const bool obstacleBound = westLimit > 0.0f || eastLimit < ARENA_LENGTH_M;
+        const int turnErrorDeg = obstacleBound ? OBSTACLE_SIDESTEP_HEADING_ERROR_DEG : MAX_HEADING_TOLERANCE_DEG;
+        const int travelErrorDeg = obstacleBound ? OBSTACLE_SIDESTEP_HEADING_ERROR_DEG : MAX_LINEAR_HEADING_ERROR_DEG;
+        const float deltaY = y - waitForVisionPose().y;
+        if (fabsf(deltaY) > POSITION_TOLERANCE_M) {
+            const bool north = deltaY > 0.0f;
+            const int sidestepHeading = north ? 90 : 270;
+            if (!laneTurnHasClearance(westLimit, eastLimit)) {
+                Enes100.println("[LANE] Insufficient room to start lane change");
+                return false;
+            }
+            if (!rotateTo(sidestepHeading, turnErrorDeg)) return false;
+            // Allow for the marker's Y shift when turning east again.
+            const float markerY = y + (north ? MARKER_FORWARD_FROM_TURN_CENTER_M
+                                             : -MARKER_FORWARD_FROM_TURN_CENTER_M);
+            // Restore scan X after facing east, where it can be adjusted without a turn.
+            if (!moveAlongAxisTo(-1, markerY, sidestepHeading,
+                                 travelErrorDeg, POSITION_TOLERANCE_M)) return false;
         }
 
-        if (!moveTo(-1, y)) return false;
-        if (!rotateTo(0)) return false;
+        if (!laneTurnHasClearance(westLimit, eastLimit)) {
+            Enes100.println("[LANE] Insufficient room to face east");
+            return false;
+        }
+        if (!rotateTo(0, turnErrorDeg)) return false;
 
         printPosition();
         return true;
+    }
+
+    bool alignForScan(float y, float x, float westLimit, float eastLimit) {
+        while (true) {
+            if (!enterLane(y, westLimit, eastLimit)) return false;
+            // Restore scan X facing east, even if the adjustment requires reversing.
+            if (!moveAlongAxisTo(x, -1, 0, OBSTACLE_SIDESTEP_HEADING_ERROR_DEG)) return false;
+            const VisionPose pose = waitForVisionPose();
+            if (fabsf(pose.y - y) <= POSITION_TOLERANCE_M &&
+                abs(angleError(0, pose.heading)) <= OBSTACLE_SIDESTEP_HEADING_ERROR_DEG) return true;
+        }
     }
 
     bool obstacleAhead() {
@@ -48,17 +133,29 @@ namespace {
         Enes100.println(blocked ? "[SONAR] Lane BLOCKED" : "[SONAR] No repeated obstacle detection; using lane");
         return blocked;
     }
+
+    bool crossFinalObstacle(float laneY) {
+        if (!moveAlongAxisTo(FINAL_APPROACH_X_M, -1, 0)) return false;
+        const float lastObstacleEdge = OBSTACLE_CENTER_X_M[1] + OBSTACLE_HALF_DEPTH_M;
+        VisionPose pose;
+        do {
+            if (!enterLane(laneY, lastObstacleEdge)) return false;
+            pose = waitForVisionPose();
+        } while (fabsf(pose.y - laneY) > POSITION_TOLERANCE_M ||
+                 abs(angleError(0, pose.heading)) > FINAL_HEADING_TOLERANCE_DEG);
+
+        Enes100.println("[FINISH] Full power east in lane y=", laneY, " to x=", FINISH_X_M);
+        driveFullSpeedToX(FINISH_X_M, pose);
+        Enes100.println("[FINISH] Destination reached");
+        printPosition();
+        return true;
+    }
 }
 
 void setupNavigation() {
     stopMoving();
     Serial.println("[VISION] Waiting for connection and visible marker");
-
-    while (!Enes100.isConnected() || !Enes100.isVisible()) {
-        delay(20);
-    }
-
-    startBottom = Enes100.getY() < 1.0f;
+    startBottom = waitForVisionPose().y < MIDDLE_LANE_Y;
 
     Enes100.println(startBottom ? "[START] Bottom start; using upper payload" : "[START] Top start; using lower payload");
     printPosition();
@@ -69,164 +166,121 @@ bool startedAtBottom() {
 }
 
 bool turnToPayload() {
-    const int heading = startBottom ? 90 : 270;
-
-    Enes100.println("[PAYLOAD] Facing approach row at heading ", heading);
-    return rotateTo(heading);
+    return rotateTo(payloadRoute().legs[0].heading, PAYLOAD_DRIVE_HEADING_ERROR_DEG);
 }
 
 bool approachPayload() {
-    const float approachY = startBottom ? UPPER_APPROACH_Y : LOWER_APPROACH_Y;
-    const float stageX = startBottom ? UPPER_STAGE_X : LOWER_STAGE_X;
-    const float stageY = startBottom ? UPPER_STAGE_Y : LOWER_STAGE_Y;
-    const int payloadHeading = startBottom ? 135 : 315;
+    const PayloadRoute& route = payloadRoute();
 
-    Enes100.println("[PAYLOAD] Moving vertically to approach row y=", approachY);
-
-    if (!turnToPayload()) return false;
-    if (!moveTo(-1, approachY)) return false;
-
-    // Establish the diagram's (0.50, approachY) waypoint if starting x varies.
-    if (Enes100.getX() != APPROACH_X) {
-        Enes100.println("[PAYLOAD] Aligning approach waypoint x=", APPROACH_X);
-
-        if (!rotateTo(Enes100.getX() < APPROACH_X ? 0 : 180)) return false;
-        if (!moveTo(APPROACH_X, -1)) return false;
+    for (const Waypoint& leg : route.legs) {
+        rotateTo(leg.heading, PAYLOAD_DRIVE_HEADING_ERROR_DEG);
+        moveToWaypoint(leg.x, leg.y, leg.heading);
+        Serial.print("[PAYLOAD] Reached waypoint x=");
+        Serial.print(leg.x, 3);
+        Serial.print(" y=");
+        Serial.println(leg.y, 3);
     }
 
-    Enes100.println("[PAYLOAD] Moving sideways to staging x=", stageX);
+    Waypoint target = route.seating;
+    rotateTo(target.heading, PAYLOAD_DRIVE_HEADING_ERROR_DEG);
+    bool extendedSearch = false;
+    while (true) {
+        const bool reachedTarget = moveToWaypoint(target.x, target.y, target.heading, isPayloadTouched);
+        if (waitForStableSwitchState(isPayloadTouched)) break;
+        if (!reachedTarget) continue;
 
-    if (!rotateTo(startBottom ? 0 : 180)) return false;
-    if (!moveTo(stageX, -1)) return false;
+        if (extendedSearch) {
+            Serial.println("[PAYLOAD] Waiting at contact-search limit for D12 or D13");
+            while (!waitForStableSwitchState(isPayloadTouched)) {}
+            break;
+        }
 
-    Enes100.println("[PAYLOAD] Moving vertically to staging y=", stageY);
-
-    if (!rotateTo(startBottom ? 90 : 270)) return false;
-    if (!moveTo(-1, stageY)) return false;
-    if (!rotateTo(payloadHeading)) return false;
-
-    printPosition();
-
-    // Either KW12-3 switch ends the diagonal approach.
-    Enes100.println("[PAYLOAD] Advancing until either contact switch is pressed");
-
-    while (!isPayloadTouched()) {
-        moveForward();
-        delay(10);
+        // Search along the same diagonal for a pedestal shifted from its nominal location.
+        const float extraTravel = sqrtf(2.0f) * PAYLOAD_PLACEMENT_TOLERANCE_M
+            + PAYLOAD_CONTACT_APPROACH_TOLERANCE_M;
+        const float radians = target.heading * (PI / 180.0f);
+        target.x += extraTravel * cosf(radians);
+        target.y += extraTravel * sinf(radians);
+        extendedSearch = true;
     }
 
-    const unsigned long contactTime = millis();
+    moveForwardAtFullPower();
+    delay(PAYLOAD_SEATING_MS);
+    brakeMoving();
+    delay(COMPLETED_ACTION_SETTLE_MS);
 
-    Enes100.println("[PAYLOAD] Contact detected; seating for ", SEATING_TIME_MS, " ms");
-
-    while (millis() - contactTime < SEATING_TIME_MS) {
-        moveForward();
-        delay(10);
-    }
-
-    stopMoving();
-    Enes100.println("[PAYLOAD] Seating complete; motors stopped");
-
+    const PayloadOrientation orientation = waitForStableSwitchState(readPayloadOrientation);
+    const int topography = orientation == PayloadOrientation::C ? TOP_C :
+                           orientation == PayloadOrientation::B ? TOP_B : TOP_A;
+    Enes100.mission(TOPOGRAPHY, topography);
     return true;
 }
 
 bool leavePayload() {
+    const Waypoint& staging = payloadRoute().legs[2];
     Enes100.println("[EXIT] Reversing diagonally away from payload");
 
-    if (startBottom) {
-        // Upper payload: reverse southeast, move east, then south.
-        if (!rotateTo(135)) return false;
-        if (!moveTo(UPPER_STAGE_X, UPPER_STAGE_Y, true)) return false;
+    // Back out on the seating heading before making any turn.
+    if (!moveTo(staging.x, staging.y, true, false, PAYLOAD_DRIVE_HEADING_ERROR_DEG, true)) return false;
 
-        Enes100.println("[EXIT] Moving east to clear upper payload");
-
-        if (!rotateTo(0)) return false;
-        if (!moveTo(PAYLOAD_CLEARANCE_X, -1)) return false;
-
-        Enes100.println("[EXIT] Moving south into middle lane");
-
-        if (!rotateTo(270)) return false;
-        if (!moveTo(-1, MIDDLE_LANE_Y)) return false;
-    } else {
-        // Lower payload: reverse northwest, north, then east.
-        if (!rotateTo(315)) return false;
-        if (!moveTo(LOWER_STAGE_X, LOWER_STAGE_Y, true)) return false;
-
-        Enes100.println("[EXIT] Facing south; reversing north into middle lane");
-
-        if (!rotateTo(270)) return false;
-        if (!moveTo(-1, MIDDLE_LANE_Y, true)) return false;
-
-        Enes100.println("[EXIT] Facing west; reversing east to clearance x");
-
-        if (!rotateTo(180)) return false;
-        if (!moveTo(PAYLOAD_CLEARANCE_X, -1, true)) return false;
-
-        Enes100.println("[EXIT] Turning 180 degrees to face obstacles");
-    }
-
-    if (!rotateTo(0)) return false;
-
-    Enes100.println("[EXIT] Payload cleared; facing east in middle lane");
-    printPosition();
-
-    return true;
+    // Both staging rows are clear of the pedestal. Travel east there before joining the middle lane.
+    rotateTo(0, PAYLOAD_DRIVE_HEADING_ERROR_DEG);
+    moveToWaypoint(PAYLOAD_CLEARANCE_X, staging.y, 0);
+    return enterLane(MIDDLE_LANE_Y);
 }
 
 bool navigateObstacles() {
-    Enes100.println("[OBSTACLES] Using middle and bottom lanes only");
+    if (!OBSTACLE_GAP_FITS_TAIL) {
+        Enes100.println("[OBSTACLES] Configured footprint cannot turn in the obstacle gap");
+        return false;
+    }
+    Enes100.println("[OBSTACLES] Using all three lanes");
 
     if (!enterLane(MIDDLE_LANE_Y)) return false;
 
-    float lane = MIDDLE_LANE_Y;
+    const float lanes[] = {BOTTOM_LANE_Y, MIDDLE_LANE_Y, TOP_LANE_Y};
+    // Try the current lane, then the nearest alternatives. Prefer bottom in a tie.
+    const int scanOrder[][3] = {{0, 1, 2}, {1, 0, 2}, {2, 1, 0}};
+    int lane = 1;
 
     for (int column = 0; column < 2; ++column) {
-        Enes100.println("[OBSTACLES] Approaching column ", column + 1, " in lane y=", lane);
+        const float scanX = OBSTACLE_SCAN_X_M[column];
+        const float westLimit = column == 0 ? 0.0f : OBSTACLE_CENTER_X_M[column - 1] + OBSTACLE_HALF_DEPTH_M;
+        const float eastLimit = OBSTACLE_CENTER_X_M[column] - OBSTACLE_HALF_DEPTH_M;
+        Enes100.println("[OBSTACLES] Approaching column ", column + 1, " in lane y=", lanes[lane]);
 
-        if (!rotateTo(0)) return false;
+        // Reach the scan strip first; enterLane sets the absolute lane Y there.
+        if (!moveAlongAxisTo(scanX, -1, 0)) return false;
 
-        // Column 1's exit and column 2's scan share x=1.90. Do not request
-        // an eastward move to a scan coordinate already reached or passed.
-        if (Enes100.getX() < OBSTACLE_SCAN_X_M[column]) {
-            if (!moveTo(OBSTACLE_SCAN_X_M[column], -1)) return false;
-        } else {
-            Enes100.println("[OBSTACLES] Already at scan position; retaining current x=", Enes100.getX());
-        }
-
-        // Column 1 checks middle first. Column 2 checks straight ahead first.
-        if (obstacleAhead()) {
-            lane = lane == MIDDLE_LANE_Y ? BOTTOM_LANE_Y : MIDDLE_LANE_Y;
-
-            Enes100.println("[OBSTACLES] Trying other lane y=", lane);
-
-            if (!enterLane(lane)) return false;
-
-            if (obstacleAhead()) {
-                stopMoving();
-                Enes100.println("[FAILED] Both permitted lanes are blocked at column ", column + 1);
-                return false;
+        // Choose an open lane independently in this column, starting with the arrival lane.
+        bool foundLane = false;
+        int currentLane = lane;
+        for (const int candidate : scanOrder[lane]) {
+            // Re-center in the scan strip midway through a two-lane sidestep.
+            if (abs(candidate - currentLane) == 2 &&
+                !alignForScan(MIDDLE_LANE_Y, scanX, westLimit, eastLimit)) return false;
+            if (!alignForScan(lanes[candidate], scanX, westLimit, eastLimit)) return false;
+            currentLane = candidate;
+            if (!obstacleAhead()) {
+                lane = candidate;
+                foundLane = true;
+                break;
             }
         }
+        if (!foundLane) {
+            Enes100.println("[FAILED] All three lanes blocked at column ", column + 1);
+            return false;
+        }
 
-        Enes100.println("[OBSTACLES] Crossing column ", column + 1, " in lane y=", lane);
+        Enes100.println("[OBSTACLES] Crossing column ", column + 1, " in lane y=", lanes[lane]);
 
-        if (!moveTo(OBSTACLE_CLEAR_X_M[column], -1)) return false;
+        // Continue east until the rear clears; the next lane change sets Y.
+        if (!moveAlongAxisTo(OBSTACLE_CLEAR_X_M[column], -1, 0)) return false;
 
         Enes100.println("[OBSTACLES] Rear cleared column ", column + 1);
     }
 
-    Enes100.println("[LOG] Moving beyond obstacles before changing lanes");
-
-    if (!moveTo(LOG_APPROACH_X, -1)) return false;
-    if (!enterLane(FINISH_Y_M)) return false;
-
-    Enes100.println("[LOG] Final approach to x=", FINISH_X_M, " in bottom lane");
-
-    if (!moveTo(FINISH_X_M, -1)) return false;
-
-    stopMoving();
-    Enes100.println("[LOG] Destination reached");
-    printPosition();
-
-    return true;
+    // Quick swap: comment the limbo call and uncomment the log call.
+    return crossFinalObstacle(TOP_LANE_Y);         // Under the limbo.
+    // return crossFinalObstacle(BOTTOM_LANE_Y);   // Over the log.
 }

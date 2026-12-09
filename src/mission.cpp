@@ -6,8 +6,8 @@
 #include "sensors.h"
 
 void setupFan() {
-    digitalWrite(FAN_PIN, LOW);
     pinMode(FAN_PIN, OUTPUT);
+    digitalWrite(FAN_PIN, LOW);
 }
 
 void turnFanOn() {

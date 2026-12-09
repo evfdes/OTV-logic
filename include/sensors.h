@@ -12,12 +12,17 @@ constexpr uint8_t LEFT_FLAME_IR_PIN = A0;
 constexpr uint8_t RIGHT_FLAME_IR_PIN = A2;
 constexpr uint8_t BACK_FLAME_IR_PIN = A1;
 
-//KW12-3 Switch Pin Definitions
-constexpr uint8_t RIGHT_KW12_3_PIN = 12;
-constexpr uint8_t LEFT_KW12_3_PIN = 13;
+// KW12-3 switches, wired active-low.
+constexpr uint8_t RIGHT_PAYLOAD_CONTACT_PIN = 12;
+constexpr uint8_t LEFT_PAYLOAD_CONTACT_PIN = 13;
+constexpr uint8_t LEFT_PAYLOAD_ORIENTATION_PIN = A4;
+constexpr uint8_t RIGHT_PAYLOAD_ORIENTATION_PIN = A5;
+
+enum class PayloadOrientation { A, B, C };
 
 void setupSensors();
 int getFrontDistance();
 bool isPayloadTouched();
+PayloadOrientation readPayloadOrientation();
 bool isFlameDetected();
 int countFlamesDetected();

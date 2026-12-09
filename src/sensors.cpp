@@ -17,8 +17,10 @@ void setupSensors() {
     pinMode(RIGHT_FLAME_IR_PIN, INPUT);
 
     //Digital Input with Pullup
-    pinMode(LEFT_KW12_3_PIN, INPUT_PULLUP);
-    pinMode(RIGHT_KW12_3_PIN, INPUT_PULLUP);
+    pinMode(RIGHT_PAYLOAD_CONTACT_PIN, INPUT_PULLUP);
+    pinMode(LEFT_PAYLOAD_CONTACT_PIN, INPUT_PULLUP);
+    pinMode(LEFT_PAYLOAD_ORIENTATION_PIN, INPUT_PULLUP);
+    pinMode(RIGHT_PAYLOAD_ORIENTATION_PIN, INPUT_PULLUP);
 }
 
 int getFrontDistance() {
@@ -84,8 +86,14 @@ int getFrontDistance() {
 }
 
 bool isPayloadTouched() {
-    return digitalRead(LEFT_KW12_3_PIN) == LOW ||
-           digitalRead(RIGHT_KW12_3_PIN) == LOW;
+    return digitalRead(RIGHT_PAYLOAD_CONTACT_PIN) == LOW ||
+           digitalRead(LEFT_PAYLOAD_CONTACT_PIN) == LOW;
+}
+
+PayloadOrientation readPayloadOrientation() {
+    if (digitalRead(LEFT_PAYLOAD_ORIENTATION_PIN) == LOW) return PayloadOrientation::C;
+    if (digitalRead(RIGHT_PAYLOAD_ORIENTATION_PIN) == LOW) return PayloadOrientation::B;
+    return PayloadOrientation::A;
 }
 
 int countFlamesDetected() {

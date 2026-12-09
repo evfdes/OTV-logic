@@ -29,6 +29,7 @@ void setup() {
 
     // begin() starts the connection task; setupNavigation() waits for vision.
     setupNavigation();
+    Enes100.println("=========================================NEW RUN=========================================");
     Enes100.println("[SETUP] Ready to begin mission");
 }
 
@@ -62,7 +63,7 @@ void loop() {
             turnFanOff();
 
             if (!reported) {
-                Enes100.println(stage == MissionStage::DONE ? "[DONE] Reached log destination" : "[FAILED] Mission stopped; see previous stage");
+                Enes100.println(stage == MissionStage::DONE ? "[DONE] Reached destination" : "[FAILED] Mission stopped; see previous stage");
                 reported = true;
             }
 
