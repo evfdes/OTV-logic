@@ -1793,6 +1793,7 @@ VisionSystemClientR4::VisionSystemClientR4()
     _x(-1.0f),
     _y(-1.0f),
     _theta(-1.0f),
+    _poseSequence(0),
     _droppedMessages(0),
     _debugEnabled(false),
     _taskHandle(nullptr),
@@ -2320,6 +2321,7 @@ void VisionSystemClientR4::handleAruco(const String& message) {
     location.x = x;
     location.y = y;
     location.theta = theta;
+    ++_poseSequence;  // Also increments when coordinates are unchanged.
   } else {
     _x = _y = _theta = -1.0f;
     location.x = location.y = location.theta = -1.0;
@@ -2515,6 +2517,7 @@ float VisionSystemClientR4::getY() const { return _y; }
 float VisionSystemClientR4::getTheta() const { return _theta; }
 bool VisionSystemClientR4::isVisible() const { return _visible; }
 bool VisionSystemClientR4::updateLocation() const { return true; }
+uint32_t VisionSystemClientR4::poseSequence() const { return _poseSequence; }
 
 void VisionSystemClientR4::println() {
   enqueueRaw("\n");

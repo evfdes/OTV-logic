@@ -130,6 +130,7 @@ public:
   float getTheta() const;
   bool isVisible() const;
   bool updateLocation() const;
+  uint32_t poseSequence() const;  // Increments on each received visible camera pose.
 
   void mission(int type, int message);
   void mission(int type, double message);
@@ -265,6 +266,7 @@ private:
   volatile float _x;
   volatile float _y;
   volatile float _theta;
+  volatile uint32_t _poseSequence;
   volatile uint32_t _droppedMessages;
 
   bool _debugEnabled;

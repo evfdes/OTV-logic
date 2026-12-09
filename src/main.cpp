@@ -1,84 +1,75 @@
+#ifdef OTV_OBSTACLE_TEST
+#include "../tests/obstacle_test.cpp"
+#else
 #include <Arduino.h>
-#include <math.h>
 #include <Enes100.h>
 #include "config.h"
 #include "drive.h"
 #include "mission.h"
 #include "navigation.h"
-#include "safety.h"
 #include "sensors.h"
 
-// Ensure the safety setup routine is declared before it is called.
-void setupSafety();
-void inhibitRobotPower();
-void enableRobotPower();
-void updateSafety();
-bool robotEnabled();
-void enableIdlePower();
-void missionStartReady();
-void disableRobotPower();
-
-// Only start when the camera is connected and can see a valid marker position.
-bool visionReady() {
-    if (!Enes100.isConnected() || !Enes100.isVisible())
-        return false;
-
-    const float x = Enes100.getX();
-    const float y = Enes100.getY();
-    const float angle = Enes100.getTheta();
-    
-    return isfinite(x) && isfinite(y) && isfinite(angle) &&
-           x >= 0 && x <= ARENA_LENGTH_M &&
-           y >= 0 && y <= ARENA_WIDTH_M;
-}
+enum class MissionStage { PAYLOAD, EXTINGUISH, EXIT, OBSTACLES, DONE, FAILED };
+MissionStage stage = MissionStage::PAYLOAD;
 
 void setup() {
-    setupSafety();
     Serial.begin(9600);
     initDrivePins();
     setupSensors();
     setupFan();
+    stopMoving();
 
-    if (MARKER_ID < 0 || !Enes100.begin("Pyromaniacs", FIRE, MARKER_ID, ROOM_NUMBER)) {
-        Serial.println("Set MARKER_ID in config.h; vision must initialize before running.");
-        inhibitRobotPower();
-    }
-}
+    Serial.println("[SETUP] Starting ENES100 connection");
 
-void loop() {
-    updateSafety();
-
-    if (!robotEnabled()) {
-        // Before re-energizing the relay, clear any commands remaining
-        // from an interrupted run. Keep both actuators idle during the wait.
-        stopMoving();
-        turnFanOff();
-        enableIdlePower();
-    }
-
-    missionStartReady();
-    if (!visionReady()) {
-        delay(20);
+    if (!Enes100.begin("Pyromaniacs", FIRE, MARKER_ID, ROOM_NUMBER)) {
+        Serial.println("[FAILED] ENES100 could not initialize");
+        stage = MissionStage::FAILED;
         return;
     }
 
-    // Restart the COMPLETE route from the OTV's new position. The Arduino
-    // itself and its vision connection do not need another hardware reset.
+    // begin() starts the connection task; setupNavigation() waits for vision.
     setupNavigation();
-    enableRobotPower();
-    if (!robotEnabled()) return;
-    startRunTimer(); // The 5-minute drive-speed timer begins at mission start.
+    Enes100.println("=========================================NEW RUN=========================================");
+    Enes100.println("[SETUP] Ready to begin mission");
+}
 
-    const bool success = approachPayload() && extinguishFlames() && leavePayload() && navigateObstacles();
-    
-    stopMoving();
-    turnFanOff();
-    
-    const bool completedWithoutKill = robotEnabled();
-   
-    disableRobotPower();
-    if (completedWithoutKill) {
-        Serial.println(success ? "Route complete." : "Stopped before completing route.");
-        Enes100.println(success ? "Route complete." : "Stopped before completing route.");
+void loop() {
+    switch (stage) {
+        case MissionStage::PAYLOAD:
+            Enes100.println("[STAGE] Approaching payload");
+            stage = approachPayload() ? MissionStage::EXTINGUISH : MissionStage::FAILED;
+            break;
+
+        case MissionStage::EXTINGUISH:
+            Enes100.println("[STAGE] Payload seated; extinguishing flames");
+            stage = extinguishFlames() ? MissionStage::EXIT : MissionStage::FAILED;
+            break;
+
+        case MissionStage::EXIT:
+            Enes100.println("[STAGE] Flames extinguished; leaving payload");
+            stage = leavePayload() ? MissionStage::OBSTACLES : MissionStage::FAILED;
+            break;
+
+        case MissionStage::OBSTACLES:
+            Enes100.println("[STAGE] Payload cleared; navigating obstacles");
+            stage = navigateObstacles() ? MissionStage::DONE : MissionStage::FAILED;
+            break;
+
+        case MissionStage::DONE:
+        case MissionStage::FAILED: {
+            static bool reported = false;
+
+            stopMoving();
+            turnFanOff();
+
+            if (!reported) {
+                Enes100.println(stage == MissionStage::DONE ? "[DONE] Reached destination" : "[FAILED] Mission stopped; see previous stage");
+                reported = true;
+            }
+
+            delay(100);
+            break;
+        }
     }
 }
+#endif
